@@ -1,0 +1,73 @@
+stages:
+  - build
+  - deploy
+
+variables:
+  NODE_VERSION: "18"
+  S3_BUCKET: "ktpm-chat-frontend"
+  CLOUDFRONT_DISTRIBUTION_ID: "${CLOUDFRONT_DISTRIBUTION_ID}"  # Lấy từ GitLab CI/CD Variables
+  AWS_DEFAULT_REGION: "ap-southeast-1"
+
+# Cache node_modules để build nhanh hơn
+cache:
+  key: ${CI_COMMIT_REF_SLUG}
+  paths:
+    - node_modules/
+    - .next/cache/
+
+build:
+  stage: build
+  image: node:${NODE_VERSION}-alpine
+  before_script:
+    - echo "Installing dependencies..."
+    - npm ci --prefer-offline --no-audit
+  script:
+    - echo "Building Next.js static export..."
+    - echo "NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}" > .env.production
+    - echo "NEXT_PUBLIC_SOCKET_URL=${NEXT_PUBLIC_SOCKET_URL}" >> .env.production
+    - npm run build:static
+    - echo "Build completed successfully"
+    - ls -la out/
+  artifacts:
+    paths:
+      - out/
+    expire_in: 1 hour
+  only:
+    - develop
+
+deploy:
+  stage: deploy
+  image: amazon/aws-cli:latest
+  dependencies:
+    - build
+  before_script:
+    - echo "Configuring AWS credentials..."
+    - aws configure set aws_access_key_id "${AWS_ACCESS_KEY_ID}"
+    - aws configure set aws_secret_access_key "${AWS_SECRET_ACCESS_KEY}"
+    - aws configure set default.region "${AWS_DEFAULT_REGION}"
+    - aws --version
+  script:
+    - echo "Deploying to S3 bucket ${S3_BUCKET}..."
+    - |
+      aws s3 sync out/ s3://${S3_BUCKET}/ \
+        --delete \
+        --cache-control "public, max-age=31536000, immutable" \
+        --exclude "*.html" \
+        --exclude "*.txt"
+    - |
+      aws s3 sync out/ s3://${S3_BUCKET}/ \
+        --delete \
+        --cache-control "public, max-age=0, must-revalidate" \
+        --exclude "*" \
+        --include "*.html" \
+        --include "*.txt" \
+        --content-type "text/html"
+    - echo "Invalidating CloudFront cache..."
+    - |
+      aws cloudfront create-invalidation \
+        --distribution-id ${CLOUDFRONT_DISTRIBUTION_ID} \
+        --paths "/*"
+    - echo "Deployment completed successfully!"
+    - echo "Site URL: https://${S3_BUCKET}.s3-website-${AWS_DEFAULT_REGION}.amazonaws.com"
+  only:
+    - develop
